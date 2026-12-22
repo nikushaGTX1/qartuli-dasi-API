@@ -9,6 +9,12 @@ public interface IFileStore
 {
     /// <summary>Saves the bytes under <paramref name="key"/> and returns the public URL.</summary>
     Task<string> SaveAsync(string key, Stream content, string contentType, CancellationToken ct);
+
+    /// <summary>Removes a stored file; does nothing when it no longer exists.</summary>
+    Task DeleteAsync(string key, CancellationToken ct);
+
+    /// <summary>Free space in bytes, or null when storage has no fixed size.</summary>
+    long? FreeSpace();
 }
 
 public class R2Options
@@ -62,16 +68,19 @@ public class R2FileStore : IFileStore, IDisposable
         return $"{_options.PublicBaseUrl.TrimEnd('/')}/{key}";
     }
 
+    public Task DeleteAsync(string key, CancellationToken ct) => _client.DeleteObjectAsync(_options.Bucket, key, ct);
+
+    public long? FreeSpace() => null;
+
     public void Dispose() => _client.Dispose();
 }
 
-/// <summary>Saves files in wwwroot/uploads — for local development when R2 isn't configured.</summary>
+/// <summary>Saves files in wwwroot/uploads when R2 isn't configured (on Railway a volume is mounted there).</summary>
 public class LocalFileStore(IWebHostEnvironment env, IHttpContextAccessor http) : IFileStore
 {
     public async Task<string> SaveAsync(string key, Stream content, string contentType, CancellationToken ct)
     {
-        var root = env.WebRootPath ?? Path.Combine(env.ContentRootPath, "wwwroot");
-        var path = Path.Combine(root, key.Replace('/', Path.DirectorySeparatorChar));
+        var path = PathOf(key);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         await using (var file = File.Create(path))
             await content.CopyToAsync(file, ct);
@@ -79,6 +88,23 @@ public class LocalFileStore(IWebHostEnvironment env, IHttpContextAccessor http) 
         var req = http.HttpContext!.Request;
         return $"{req.Scheme}://{req.Host}/{key}";
     }
+
+    public Task DeleteAsync(string key, CancellationToken ct)
+    {
+        var path = PathOf(key);
+        if (File.Exists(path)) File.Delete(path);
+        return Task.CompletedTask;
+    }
+
+    public long? FreeSpace()
+    {
+        var dir = PathOf("uploads");
+        Directory.CreateDirectory(dir);
+        return new DriveInfo(dir).AvailableFreeSpace;
+    }
+
+    private string PathOf(string key) => Path.Combine(
+        env.WebRootPath ?? Path.Combine(env.ContentRootPath, "wwwroot"), key.Replace('/', Path.DirectorySeparatorChar));
 }
 
 public record UploadedImage(string Url, string ThumbUrl, int Width, int Height);

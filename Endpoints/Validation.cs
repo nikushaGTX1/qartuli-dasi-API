@@ -100,6 +100,14 @@ public static partial class Text
     [GeneratedRegex(@"^[\w-]{11}$")]
     private static partial Regex YoutubeIdOnly();
 
+    /// <summary>Address of a video uploaded through the admin panel; the group is its storage key.</summary>
+    [GeneratedRegex(@"^https?://[^/?#]+/(uploads/videos/\d{4}/\d{2}/[0-9a-f]{32}\.(?:mp4|webm))\z")]
+    private static partial Regex UploadedVideo();
+
+    /// <summary>Storage key of an uploaded video, or null for anything else (e.g. a YouTube link).</summary>
+    public static string? UploadedVideoKey(string? url) =>
+        url is not null && UploadedVideo().Match(url.Trim()) is { Success: true } m ? m.Groups[1].Value : null;
+
     public static bool IsYoutube(string? value) =>
         value is { Length: > 0 } && (YoutubeIdOnly().IsMatch(value.Trim()) ||
             (Uri.TryCreate(value.Trim(), UriKind.Absolute, out var u) && u.Scheme == "https" &&

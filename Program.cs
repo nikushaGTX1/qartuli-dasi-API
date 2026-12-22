@@ -105,6 +105,7 @@ if (r2.IsConfigured)
 else
     builder.Services.AddScoped<IFileStore, LocalFileStore>();
 builder.Services.AddScoped<ImageProcessor>();
+builder.Services.AddScoped<VideoUploader>();
 
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddScoped<Audit>();

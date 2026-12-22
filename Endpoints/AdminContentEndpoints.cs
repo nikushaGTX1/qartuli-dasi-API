@@ -25,9 +25,9 @@ public static class AdminContentEndpoints
         // videos
         g.MapGet("/videos", async (AppDbContext db) =>
             await db.Videos.AsNoTracking().OrderBy(v => v.SortOrder).ThenByDescending(v => v.AiredOn).ThenByDescending(v => v.Id).ToListAsync());
-        g.MapPost("/videos", (VideoInput i, AppDbContext db, Audit a) => SaveVideo(null, i, db, a));
-        g.MapPut("/videos/{id:int}", (int id, VideoInput i, AppDbContext db, Audit a) => SaveVideo(id, i, db, a));
-        g.MapDelete("/videos/{id:int}", (int id, AppDbContext db, Audit a) => Delete(db.Videos, id, "video", db, a));
+        g.MapPost("/videos", (VideoInput i, AppDbContext db, Audit a, IFileStore f, ILogger<VideoUploader> l) => SaveVideo(null, i, db, a, f, l));
+        g.MapPut("/videos/{id:int}", (int id, VideoInput i, AppDbContext db, Audit a, IFileStore f, ILogger<VideoUploader> l) => SaveVideo(id, i, db, a, f, l));
+        g.MapDelete("/videos/{id:int}", DeleteVideo);
 
         // photos
         g.MapGet("/photos", async (AppDbContext db) =>
@@ -69,6 +69,7 @@ public static class AdminContentEndpoints
 
         // uploads
         g.MapPost("/uploads", Upload).DisableAntiforgery();
+        g.MapPost("/uploads/video", UploadVideo);
 
         // inbox: membership applications, contact messages, newsletter
         g.MapGet("/submissions", async (AppDbContext db, string? type) =>
@@ -135,19 +136,22 @@ public static class AdminContentEndpoints
         return id is null ? Results.Created($"/api/admin/news/{n.Id}", n) : Results.Ok(n);
     }
 
-    private static async Task<IResult> SaveVideo(int? id, VideoInput i, AppDbContext db, Audit audit)
+    private static async Task<IResult> SaveVideo(int? id, VideoInput i, AppDbContext db, Audit audit,
+        IFileStore files, ILogger<VideoUploader> logger)
     {
         var v = new Validator()
             .OneOf("kind", i.Kind, VideoKinds.All)
             .Localized("title", i.Title, 300)
             .Localized("show", i.Show, 200, required: false)
             .Localized("channel", i.Channel, 100, required: false);
-        if (!Text.IsYoutube(i.YoutubeUrl)) v.Add("youtubeUrl", "Paste a YouTube link (youtube.com or youtu.be).");
+        if (!Text.IsYoutube(i.YoutubeUrl) && Text.UploadedVideoKey(i.YoutubeUrl) is null)
+            v.Add("youtubeUrl", "Upload a video or paste a YouTube link (youtube.com or youtu.be).");
         if (!v.IsValid) return v.Problem();
 
         var x = id is null ? new Video() : await db.Videos.FindAsync(id);
         if (x is null) return Results.NotFound();
 
+        var oldUrl = x.YoutubeUrl;
         x.Kind = i.Kind!;
         x.YoutubeUrl = i.YoutubeUrl!.Trim();
         x.Title = Text.Clean(i.Title);
@@ -162,7 +166,25 @@ public static class AdminContentEndpoints
         await db.SaveChangesAsync();
         audit.Log(id is null ? "create" : "update", "video", x.Id, x.Title.Ka);
         await db.SaveChangesAsync();
+        if (oldUrl != x.YoutubeUrl) await RemoveVideoFile(oldUrl, db, files, logger);
         return id is null ? Results.Created($"/api/admin/videos/{x.Id}", x) : Results.Ok(x);
+    }
+
+    private static async Task<IResult> DeleteVideo(int id, AppDbContext db, Audit audit, IFileStore files, ILogger<VideoUploader> logger)
+    {
+        var url = await db.Videos.Where(v => v.Id == id).Select(v => v.YoutubeUrl).FirstOrDefaultAsync();
+        var result = await Delete(db.Videos, id, "video", db, audit);
+        await RemoveVideoFile(url, db, files, logger);
+        return result;
+    }
+
+    /// <summary>Frees the space of an uploaded video that no record uses any more.</summary>
+    private static async Task RemoveVideoFile(string? url, AppDbContext db, IFileStore files, ILogger logger)
+    {
+        if (Text.UploadedVideoKey(url) is not { } key || await db.Videos.AnyAsync(v => v.YoutubeUrl.EndsWith(key))) return;
+        // The record is already saved: a file that can't be removed must not turn that into an error.
+        try { await files.DeleteAsync(key, CancellationToken.None); }
+        catch (Exception e) { logger.LogWarning(e, "Could not delete the video file {Key}.", key); }
     }
 
     private static async Task<IResult> SavePhoto(int? id, PhotoInput i, AppDbContext db, Audit audit)
@@ -310,6 +332,22 @@ public static class AdminContentEndpoints
             return Results.Ok(result);
         }
         catch (ImageUploadException e)
+        {
+            return new Validator().Add("file", e.Message).Problem();
+        }
+    }
+
+    /// <summary>The request body is the video file itself (not a form), so large files are never held in memory.</summary>
+    private static async Task<IResult> UploadVideo(HttpRequest request, VideoUploader videos, Audit audit, AppDbContext db, CancellationToken ct)
+    {
+        try
+        {
+            var url = await videos.SaveAsync(request, ct);
+            audit.Log("upload", "video", null, url);
+            await db.SaveChangesAsync(ct);
+            return Results.Ok(new { url });
+        }
+        catch (VideoUploadException e)
         {
             return new Validator().Add("file", e.Message).Problem();
         }
